@@ -147,6 +147,17 @@ function load(file, buf) {
   if (H) x.tinyasr_set_parallel_for(m, x.tinyasr_web_parallel_for(), 0, H + 1);
   models[file] = m;
 }
+// A session / file takes exactly one language (tinylid picks it, below); without one, or with several, the library
+// returns NULL and says why
+function create(make, lang) {
+  const l = cstr(lang || ""), err = x.tinyasr_alloc(512);
+  mem()[err] = 0;
+  const p = make(l[0], err, 512), e = str(err);
+  free(l); x.tinyasr_dealloc(err, 512);
+  if (!p) throw new Error(e || "could not start recognition");
+  return p;
+}
+const newSession = lang => create((l, err, n) => x.tinyasr_session_new(M, l, x.tinyasr_clock(), BEAM, 0, err, n), lang);
 function stop() {
   if (!S) return;
   postMessage({ type: "events", ev: JSON.parse(str(x.tinyasr_session_finish(S))) });
@@ -168,16 +179,12 @@ onmessage = async ev => {
     } else if (m.type === "start") {
       stop();
       M = models[m.file];
-      const l = cstr(m.langs), s0 = m.start ? cstr(m.start) : null;
-      S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), BEAM, 0);
-      free(l); if (s0) free(s0);
+      S = newSession(m.lang);
     } else if (m.type === "replay") {
       // auto-detect switched the language: the old session is dropped (no events), a new one hears the recording so far
       if (S) { x.tinyasr_session_free(S); S = 0; }
       M = models[m.file];
-      const l = cstr(m.langs), s0 = cstr(m.langs.split(",")[0]);  // start in the first language (the library orders by the model)
-      S = x.tinyasr_session_new(M, l[0], s0[0], x.tinyasr_clock(), BEAM, 0);
-      free(l); free(s0);
+      S = newSession(m.lang);
       const ev = [];
       for (const c of m.chunks) ev.push(...JSON.parse(str(withPcm(c, p => x.tinyasr_session_push(S, p, c.length)))));
       postMessage({ type: "events", reset: true, ev });
@@ -188,10 +195,9 @@ onmessage = async ev => {
       stop(); postMessage({ type: "stopped" });
     } else if (m.type === "file") {
       stop();
-      const t = performance.now(), l = cstr(m.langs);
+      const t = performance.now();
       const totalSec = m.x.length / 16000;
-      const f = x.tinyasr_file_new(models[m.file], l[0], BEAM);
-      free(l);
+      const f = create((l, err, n) => x.tinyasr_file_new(models[m.file], l, BEAM, err, n), m.lang);
       const drain = () => {
         for (let r; (r = x.tinyasr_file_next(f));) {
           postMessage({ type: "events", ev: [{ type: "commit", words: JSON.parse(str(r)) }] });
@@ -269,13 +275,14 @@ const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", 
 // models next to the page (repository root: models/); downloaded on first use. They're stored gzip-compressed
 // (name.gz, unpacked here); a plain file of the name is used when there's no .gz. mb: the download (gzip) size
 const BASE = "../models/";
+// langs: what the page offers; English only in en-ru-uk (the other models still write English words said inside their speech)
 const MODELS = [
   { file: "en-ru-uk.tzf", name: "English, Russian, Ukrainian", langs: ["en", "ru", "uk"], mb: 33.4 },
-  { file: "en-es-it-pt.tzf", name: "English, Spanish, Italian, Portuguese", langs: ["en", "es", "it", "pt"], mb: 32.2 },
+  { file: "en-es-it-pt.tzf", name: "Spanish, Italian, Portuguese", langs: ["es", "it", "pt"], mb: 32.2 },
   { file: "uz.tzf", name: "Uzbek", langs: ["uz-Latn", "uz-Latin-Russian", "uz-Cyrl"], mb: 34.2 },
   // Persian v2 (TZF7, tinyasr 9: Zapformer c6 NO LSTM, ZWNJ-preserving + colloquial Neyshekar + native English code-switching)
   { file: "fa.tzf", name: "Persian", langs: ["fa"], mb: 35.8 },
-  { file: "en-km.tzf", name: "English, Khmer", langs: ["en", "km"], mb: 30.1 },
+  { file: "en-km.tzf", name: "Khmer", langs: ["km"], mb: 30.1 },
   // Arabic (TZF7, tinyasr 7: per-dialect decoder + ultra-soft VAD thresholds 0.10 / 0.06); English / French words inside
   { file: "ar.tzf", name: "Arabic (standard + 11 dialects)", langs: ["ar", "ar-EG", "ar-Levantine", "ar-Gulf", "ar-IQ", "ar-MA", "ar-DZ", "ar-TN", "ar-LY", "ar-SD", "ar-YE", "ar-MR"], mb: 31.3 },
   // Indonesian + Malay (TZF4: the code also sets the decoder, so each is written its own way: karena / kerana); English words inside kept
@@ -397,6 +404,9 @@ const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4
 // tinylid runs once the speech heard so far (pauses not counted) is this long; its top language counts when this sure.
 // Later checks hear more and can still correct an earlier verdict (a short window is often unsure or wrong).
 const LID_AT = [[1, 0.85], [2, 0.75], [5, 0.6], [10, 0.6], [20, 0.6]];
+// An unsure answer (at Stop, or for a file) replaces the current / remembered language only from this probability: on 949 unsure clips
+// (0.7-2.5 s of en / ru / uk speech) the top language was right in 15-34% below it, in 51-55% above
+const LID_MOVE = 0.4;
 // a model's code as shown: the language's own name, and for a variant ("uz-Cyrl", "uz-Latin-Russian") its label: the
 // browser's script / region names when it knows each subtag ("Cyrillic"), else the subtags capitalized, joined by ", "
 // ("Latin, Russian"); an app first looks up its own string Language<Subtags> (LanguageUzLatinRussian)
@@ -416,14 +426,13 @@ const langName = l => {
   return v ? `${name} (${v})` : name;
 };
 const auto = () => $("model").value === "auto";
-// the model's own codes for languages: tinylid's "uz" → the variant picked for it ("uz-Cyrl"; the model's first by
-// default). Every recognition in a language other than English also considers English when the model has it: an English
-// sentence comes out in English even before tinylid notices; the first language stays the session's start
-function codes(file, L) {
+// the model's own code for a language: tinylid's "uz" → the variant picked for it ("uz-Cyrl"; the model's first by
+// default)
+const CODES = { nn: "no-Nynorsk", kmr: "ku-Kurmanji", ckb: "ku-Sorani" };
+function code(file, l) {
   const M = MODELS.find(m => m.file === file);
-  const out = L.split(",").map(l => M.langs.includes(l) ? l : variantOf(M, l));
-  if (M.langs.includes("en") && !out.includes("en")) out.push("en");
-  return out.join(",");
+  l = CODES[l] || l;
+  return M.langs.includes(l) ? l : variantOf(M, l);
 }
 function variantOf(M, l) {
   const v = M.langs.filter(t => base(t) === l);
@@ -432,11 +441,15 @@ function variantOf(M, l) {
   return v.includes(picked) ? picked : v[0] || l;
 }
 // the last language tinylid was sure of: where the next recording starts (this browser only)
-function lastLang() {
+function savedLang() {
   let l = null;
   try { l = localStorage.getItem("tinyasr.lang"); } catch {}
+  return l in MODEL_OF ? l : null;
+}
+function lastLang() {
+  const l = savedLang();
   const ui = (navigator.language || "en").slice(0, 2);
-  return l in MODEL_OF ? l : ui in MODEL_OF ? ui : "en";
+  return l || (ui in MODEL_OF ? ui : "en");
 }
 function saveLang(l) { try { localStorage.setItem("tinyasr.lang", l); } catch {} }
 
@@ -561,7 +574,6 @@ function onWorker(ev) {
       } else if (e.type === "replace") {
         const cur = paras[paras.length - 1]; cur.splice(0, cur.length, ...e.words); renderFrozen(); openW = []; tail = [];
       } else if (e.type === "partial") { openW = e.open; tail = e.tail; }
-      else if (e.type === "language" && recording) status(`Listening… language: ${esc(langName(e.lang))}`);
     }
     show();
   } else if (m.type === "progress") {
@@ -572,7 +584,8 @@ function onWorker(ev) {
   }
 }
 function busy(b) { ["mic", "model", "lang", "file"].forEach(id => $(id).disabled = b); }
-function langs() { if (auto()) return lastLang(); const M = MODELS[+$("model").value]; return $("lang").value || M.langs.join(","); }
+// the language to recognize in: always one (picked by hand, or the last one tinylid was sure of)
+const theLang = () => auto() ? lastLang() : $("lang").value;
 
 // ---- language auto-detect (tinylid) ----
 let lid = null, lidLangs = null, lidSeq = 0;
@@ -637,18 +650,8 @@ async function verdict(x, sec, minP) {
   if (r) r.sure = r.p >= minP && r.lang !== "other";
   return r;
 }
-// when tinylid is not sure: the supported languages it gives >= 10%, in the model holding most of their probability,
-// plus the current language if that model has it. tinyasr then decodes in each and keeps the transcript it is surest of.
-function candidates(r, cur) {
-  const sup = r.top.filter(t => t.lang in MODEL_OF && t.p >= 0.1);
-  if (!sup.length) return null;
-  const mass = {};
-  for (const t of sup) mass[MODEL_OF[t.lang]] = (mass[MODEL_OF[t.lang]] || 0) + t.p;
-  const mi = +Object.keys(mass).sort((a, b) => mass[b] - mass[a])[0];
-  const langs = sup.filter(t => MODEL_OF[t.lang] === mi).map(t => t.lang);
-  if (cur && MODELS[mi].langs.includes(cur) && !langs.includes(cur)) langs.push(cur);
-  return { mi, langs };
-}
+// when tinylid is not sure: still one language, the likeliest it heard that a model recognizes ({lang, p}; null below 10%)
+const likeliest = r => r.top.find(t => t.lang in MODEL_OF && t.p >= 0.1) || null;
 // tinylid's last answer: its top 5 languages, the speech it heard, and whether that counted
 function showLid(r, sec, minP) {
   const el = $("lid"); el.hidden = false;
@@ -691,7 +694,7 @@ $("mic").onclick = async () => {
       if (auto()) autoStep(rec);
     };
     const { stream, ctx } = await openMic(true, onChunk);
-    worker.postMessage({ type: "start", file: MODELS[mi].file, langs: codes(MODELS[mi].file, auto() ? startLang : langs()), start: auto() ? codes(MODELS[mi].file, startLang).split(",")[0] : $("lang").value || (navigator.language || "en").slice(0, 2) });
+    worker.postMessage({ type: "start", file: MODELS[mi].file, lang: code(MODELS[mi].file, startLang || theLang()) });
     recording = { stream, ctx, rec };
     $("mic").disabled = false; $("mic").textContent = "■ Stop"; $("mic").classList.add("on");
     status(auto() ? `Listening… (${esc(langName(startLang))}, detecting the language)` : "Listening…");
@@ -709,12 +712,12 @@ function autoStep(rec) {
     rec.busy = false;
     if (r !== undefined) rec.step++;  // that much speech heard: the next check waits for more
     if (!r) return;
-    if (!r.sure) return;  // not sure: keep going (a session in several languages costs that many decodes: only at Stop)
+    if (!r.sure) return;  // not sure: keep going (the next check hears more; at Stop the likeliest may be taken)
     if (!(r.lang in MODEL_OF)) {
       if (recording?.rec === rec) status(`Listening… this sounds like ${esc(langName(r.lang))} (${Math.round(100 * r.p)}%), which no model recognizes yet; staying with ${esc(langName(rec.lang))}`);
       return;
     }
-    if (r.lang === rec.lang && !rec.langs) {
+    if (r.lang === rec.lang) {
       rec.confirmed = true; saveLang(r.lang);
       if (recording?.rec === rec) status(`Listening… ${esc(langName(r.lang))} (detected, ${Math.round(100 * r.p)}%)`);
       return;
@@ -739,20 +742,20 @@ async function finalCheck(rec) {
     if (r.lang !== rec.lang) switchTo(rec, r);
     return;
   }
-  // not sure (a short phrase): let tinyasr choose among tinylid's candidates
-  const c = candidates(r, rec.lang);
-  if (!c || (c.langs.length === 1 && c.langs[0] === rec.lang) || c.langs.join(",") === rec.langs) return;
-  switchTo(rec, r, c);
+  // not sure (a short phrase, or noise): tinylid's likeliest language, unless that is little more than a guess (see
+  // LID_MOVE); then the recording stays in the language it was recognized in
+  const t = likeliest(r);
+  if (t && t.p >= LID_MOVE && t.lang !== rec.lang) switchTo(rec, t, false);
 }
-async function switchTo(rec, r, c) {
-  const mi = c ? c.mi : MODEL_OF[r.lang], L = c ? c.langs.join(",") : r.lang;
+async function switchTo(rec, r, sure = true) {
+  const mi = MODEL_OF[r.lang];
   if (recording?.rec === rec) status(`Listening… switching to ${esc(langName(r.lang))} (${Math.round(100 * r.p)}%)${loaded[MODELS[mi].file] ? "" : ", downloading its model"}`);
   await getModel(mi);
   if ((recording && recording.rec !== rec) || fileMode || rec.cleared || (rec.done && paras[paras.length - 1] !== rec.para)) return;  // something newer started meanwhile
-  rec.lang = c ? null : r.lang; rec.langs = c ? L : null; rec.file = MODELS[mi].file;
+  rec.lang = r.lang; rec.file = MODELS[mi].file;
   const live = recording?.rec === rec;
-  worker.postMessage({ type: "replay", file: rec.file, langs: codes(rec.file, L), chunks: recAudio.map(c => c.slice()), finish: !live });
-  const what = c ? `${c.langs.map(langName).map(esc).join(" / ")} (tinylid not sure; the recognizer picks)` : `${esc(langName(r.lang))} (detected, ${Math.round(100 * r.p)}%)`;
+  worker.postMessage({ type: "replay", file: rec.file, lang: code(rec.file, r.lang), chunks: recAudio.map(c => c.slice()), finish: !live });
+  const what = `${esc(langName(r.lang))} (${sure ? "detected" : "likeliest, not sure"}, ${Math.round(100 * r.p)}%)`;
   status(live ? `Listening… ${what}` : `Done: ${what}`);
 }
 // The microphone at the device's own rate (a 16 kHz AudioContext on a 48 kHz input gives silence on some setups),
@@ -827,7 +830,7 @@ async function transcribeFile(f) {
     const off = new OfflineAudioContext(1, Math.ceil(dec.duration * 16000), 16000);
     const s = off.createBufferSource(); s.buffer = dec; s.connect(off.destination); s.start();
     const x = (await off.startRendering()).getChannelData(0).slice();
-    let L = auto() ? null : langs(), file = MODELS[mi]?.file;
+    let L = auto() ? null : theLang(), file = MODELS[mi]?.file;
     if (auto()) {
       // all the speech tinylid can take (<= 30 s; the more it hears, the surer it is), else the shorter windows; else the
       // remembered language
@@ -843,15 +846,16 @@ async function transcribeFile(f) {
       let mi2;
       if (r?.sure && r.lang in MODEL_OF) { L = r.lang; mi2 = MODEL_OF[L]; saveLang(L); status(`Detected ${esc(langName(L))} (${Math.round(100 * r.p)}%)…`); }
       else {
-        const c = first && !first.sure ? candidates(first, lastLang()) : null;
-        if (c) { L = c.langs.join(","); mi2 = c.mi; status(`Language not clear; the recognizer picks among ${c.langs.map(langName).map(esc).join(" / ")}…`); }
+        // not sure: the likeliest, unless that is little more than a guess (LID_MOVE) and there is a remembered language
+        const t = first && !first.sure ? likeliest(first) : null;
+        if (t && (t.p >= LID_MOVE || !savedLang())) { L = t.lang; mi2 = MODEL_OF[L]; status(`Language not clear; using the likeliest, ${esc(langName(L))} (${Math.round(100 * t.p)}%)…`); }
         else { L = lastLang(); mi2 = MODEL_OF[L]; status(r?.sure ? `This sounds like ${esc(langName(r.lang))}, which no model recognizes yet; using ${esc(langName(L))}…` : `Language not clear; using ${esc(langName(L))}…`); }
       }
       file = MODELS[mi2].file;
       await getModel(mi2);
     } else await getModel(mi);
     status("Transcribing…");
-    worker.postMessage({ type: "file", file, x, langs: codes(file, L) }, [x.buffer]);
+    worker.postMessage({ type: "file", file, x, lang: code(file, L) }, [x.buffer]);
   } catch (err) { busy(false); status("Could not decode the file: " + esc(err.message)); }
 }
 $("file").onchange = () => $("file").files[0] && transcribeFile($("file").files[0]);
